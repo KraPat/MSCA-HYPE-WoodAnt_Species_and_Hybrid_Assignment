@@ -1,0 +1,197 @@
+#The script has now created three files each for "combined_aqui" (so F aquilonia combining all samples) and for "aqui_subpopulations"
+# for pi, dxy, and fst:
+pixy_100kb_highCov_allSamples_dxy.txt
+pixy_100kb_highCov_allSamples_fst.txt
+pixy_100kb_highCov_allSamples_pi.txt
+
+# Remember that
+# Pi: Average number of pairwise nucleotide differences per site within a species/group
+# Fst: relative genomic divergence between species (so it depeds on what samples are used; Proportion of total genetic variance that is
+# between populations relative to total variance across both species)
+# Dxy: absolute genomic divergence between species (Average number of pairwise nucleotide differences per site between two species
+# including shared polymorphisms and fixed differences)
+
+#To briefly sanity-check them, we use the command
+P="pixy_100kb_highCov_allSamples"; for f in "${P}_pi.txt" "${P}_dxy.txt" "${P}_fst.txt"; do echo "=== $f"; head -n 3 "$f"; wc -l "$f"; done
+#which outsputs the first lines of the files
+
+#To create Manhattan plots, we use the sript below:
+vim 20.5_PixyManhattan.R
+------------
+#!/usr/bin/env Rscript
+
+# Create Manhattan-style window plots from Pixy pi, Dxy, and FST output.
+# Each PDF contains one page per population (pi) or population pair (Dxy/FST).
+# Usage:
+#   Rscript pixy_manhattan.R [pixy_output_prefix] [plot_output_directory]
+# Example:
+#   Rscript pixy_manhattan.R \
+#     /scratch/project_2009316/EuSamples/06.VCF/pixy/pi_dxy_fst/combined_aqui/pixy_100kb_highCov_allSamples
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+})
+
+args <- commandArgs(trailingOnly = TRUE)
+default_prefix <- "/scratch/project_2009316/EuSamples/06.VCF/pixy/pi_dxy_fst/combined_aqui/pixy_100kb_highCov_allSamples"
+prefix <- if (length(args) >= 1L) args[[1L]] else default_prefix
+plot_dir <- if (length(args) >= 2L) args[[2L]] else file.path(dirname(prefix), "manhattan_plots")
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+pick_col <- function(column_names, candidates, description) {
+  found <- candidates[candidates %in% column_names]
+  if (length(found) == 0L) {
+    stop("Could not identify the ", description, " column. Available columns: ",
+         paste(column_names, collapse = ", "))
+  }
+  found[[1L]]
+}
+
+read_pixy <- function(metric) {
+  path <- paste0(prefix, "_", metric, ".txt")
+  if (!file.exists(path)) stop("Input file not found: ", path)
+
+  dt <- fread(path, check.names = FALSE)
+  setnames(dt, tolower(names(dt)))
+
+  chrom_col <- pick_col(names(dt), c("chromosome", "chrom", "contig"), "chromosome/contig")
+  start_col <- pick_col(names(dt), c("window_pos_1", "window_start", "start"), "window start")
+  end_col <- pick_col(names(dt), c("window_pos_2", "window_end", "end"), "window end")
+
+  value_candidates <- switch(
+    metric,
+    pi = c("avg_pi", "pi"),
+    dxy = c("avg_dxy", "dxy"),
+    fst = c("avg_wc_fst", "avg_hudson_fst", "avg_fst", "wc_fst", "hudson_fst", "fst")
+  )
+  value_col <- value_candidates[value_candidates %in% names(dt)]
+  if (length(value_col) == 0L) {
+    # Fallback for Pixy versions whose FST estimator column has a different name.
+    pattern <- if (metric == "fst") "fst" else paste0("^avg_.*", metric)
+    value_col <- grep(pattern, names(dt), value = TRUE)
+  }
+  if (length(value_col) == 0L) {
+    stop("Could not identify the ", metric, " value column in ", path,
+         ". Available columns: ", paste(names(dt), collapse = ", "))
+  }
+  value_col <- value_col[[1L]]
+
+  out <- data.table(
+    chrom = as.character(dt[[chrom_col]]),
+    start = suppressWarnings(as.numeric(dt[[start_col]])),
+    end = suppressWarnings(as.numeric(dt[[end_col]])),
+    value = suppressWarnings(as.numeric(dt[[value_col]]))
+  )
+
+  if (metric == "pi") {
+    pop_col <- pick_col(names(dt), c("pop", "population"), "population")
+    out[, group := as.character(dt[[pop_col]])]
+  } else {
+    pop1_col <- pick_col(names(dt), c("pop1", "population1"), "first population")
+    pop2_col <- pick_col(names(dt), c("pop2", "population2"), "second population")
+    p1 <- as.character(dt[[pop1_col]])
+    p2 <- as.character(dt[[pop2_col]])
+    out[, group := ifelse(p1 <= p2, paste(p1, p2, sep = " vs "), paste(p2, p1, sep = " vs "))]
+  }
+
+  out <- out[!is.na(chrom) & is.finite(start) & is.finite(end)]
+  attr(out, "source_file") <- path
+  attr(out, "value_column") <- value_col
+  out
+}
+
+plots <- list(
+  pi = read_pixy("pi"),
+  dxy = read_pixy("dxy"),
+  fst = read_pixy("fst")
+)
+
+# Build one shared cumulative genomic x-axis layout across all three metrics.
+all_windows <- rbindlist(lapply(plots, function(x) x[, .(chrom, end)]))
+chrom_order <- unique(all_windows$chrom)
+chrom_lengths <- all_windows[, .(length = max(end, na.rm = TRUE)), by = chrom]
+chrom_lengths <- chrom_lengths[match(chrom_order, chrom)]
+chrom_lengths[, index := seq_len(.N)]
+chrom_lengths[, offset := c(0, head(cumsum(length), -1L))]
+chrom_lengths[, center := offset + length / 2]
+
+add_genome_coordinates <- function(dt) {
+  dt <- merge(dt, chrom_lengths[, .(chrom, index, offset)], by = "chrom", all.x = TRUE, sort = FALSE)
+  dt[, x := (start + end) / 2 + offset]
+  dt[, band := factor(ifelse(index %% 2L == 0L, "even", "odd"), levels = c("odd", "even"))]
+  dt
+}
+plots <- lapply(plots, add_genome_coordinates)
+
+# Limit x-axis labels when there are many contigs/scaffolds.
+tick_every <- max(1L, ceiling(nrow(chrom_lengths) / 35L))
+tick_rows <- seq.int(1L, nrow(chrom_lengths), by = tick_every)
+tick_data <- chrom_lengths[tick_rows]
+
+metric_titles <- c(
+  pi = "Nucleotide diversity (pi)",
+  dxy = "Absolute divergence (Dxy)",
+  fst = "FST"
+)
+y_labels <- c(
+  pi = "Windowed pi",
+  dxy = "Windowed Dxy",
+  fst = "Windowed FST"
+)
+
+write_metric_pdf <- function(dt, metric) {
+  groups <- sort(unique(dt$group[!is.na(dt$group) & is.finite(dt$value)]))
+  if (length(groups) == 0L) stop("No finite values to plot for metric: ", metric)
+
+  pdf_file <- file.path(plot_dir, paste0(basename(prefix), "_", metric, "_manhattan.pdf"))
+  grDevices::pdf(pdf_file, width = 13, height = 6.5, onefile = TRUE)
+  on.exit(grDevices::dev.off(), add = TRUE)
+
+  for (g in groups) {
+    d <- dt[group == g & is.finite(value)]
+    if (nrow(d) == 0L) next
+
+    p <- ggplot(d, aes(x = x, y = value, color = band)) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "grey50", size = 0.35) +
+      geom_point(size = 0.55, alpha = 0.8) +
+      scale_color_manual(values = c(odd = "#315A7D", even = "#AAB6C2"), guide = "none") +
+      scale_x_continuous(
+        breaks = tick_data$center,
+        labels = tick_data$chrom,
+        expand = expansion(mult = c(0.005, 0.005))
+      ) +
+      labs(
+        title = paste(metric_titles[[metric]], "—", g),
+        subtitle = "Each point represents one 100-kb window",
+        x = "Chromosome / contig (cumulative genomic position)",
+        y = y_labels[[metric]]
+      ) +
+      theme_bw(base_size = 11) +
+      theme(
+        panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_blank(),
+        axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+        plot.title = element_text(face = "bold")
+      )
+
+    print(p)
+  }
+
+  message("Wrote ", length(groups), " page(s): ", pdf_file)
+}
+
+for (metric in names(plots)) {
+  dt <- plots[[metric]]
+  message(metric, ": ", nrow(dt), " rows; ", uniqueN(dt$group), " population(s)/comparison(s); ",
+          sum(!is.finite(dt$value)), " missing or non-finite values")
+  write_metric_pdf(dt, metric)
+}
+#END SCRIPT 
+------------------------
+
+#We first need to load R and then run the script
+module load r-env
+Rscript 20.5_PixyManhattan.R /scratch/project_2009316/EuSamples/06.VCF/pixy/pi_dxy_fst/combined_aqui/pixy_100kb_highCov_allSamples ./
+#We can then download the pdfs and look at them
+scp krapfpat@roihu-cpu.csc.fi:/scratch/project_2009316/EuSamples/06.VCF/pixy/pi_dxy_fst/combined_aqui/*pdf ./
