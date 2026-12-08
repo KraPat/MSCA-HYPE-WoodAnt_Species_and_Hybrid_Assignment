@@ -1,0 +1,118 @@
+#Now, we filter the resulting VCF files for >10% minor allele frequency, based on recent papers:
+#https://nph.onlinelibrary.wiley.com/doi/full/10.1111/nph.18465
+#
+
+#but LEA guidelines themselves suggested 5% 
+#https://www.nature.com/articles/s41467-025-59488-6#Sec12
+
+vim 16.6_Filter_10PercMAF.sh
+------------------------------------------------------------
+#!/usr/bin/env bash
+#SBATCH --job-name=maf10_snpcount
+#SBATCH --account=project_2009316
+#SBATCH --partition=small
+#SBATCH --array=0-17%4
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
+#SBATCH --time=12:00:00
+#SBATCH --output=/scratch/project_2009316/EuSamples/06.VCF/filt/SpeciesSubsetVCF/species_masked_QC/slurm_logs/%x_%A_%a.out
+#SBATCH --error=/scratch/project_2009316/EuSamples/06.VCF/filt/SpeciesSubsetVCF/species_masked_QC/slurm_logs/%x_%A_%a.err
+
+# Apply a within-VCF minor allele frequency (MAF) threshold of 10% to the
+# final siteMiss10 VCFs, and count biallelic SNPs before and after MAF filtering.
+# Runs both matched sensitivity sets:
+#   with_flagged    = original final VCFs, retaining the MAD-flagged samples
+#   without_flagged = final VCFs after removal of the MAD-flagged samples
+# Both sets already have the original >60% sample filter and <=10% site-missingness
+# filter applied. AC/AN/AF/NS are recalculated separately for each sample set.
+
+set -euo pipefail
+module load bio-apps
+module load bcftools
+
+BASE="/scratch/project_2009316/EuSamples/06.VCF/filt/SpeciesSubsetVCF/species_masked_QC"
+MAF_ROOT="${BASE}/MAF10"
+mkdir -p "$MAF_ROOT"
+
+VCF_GROUPS=(Admi1 aqui aquiCentral aquiScand lugu para polyXrufa prat rufa)
+SCENARIOS=(with_flagged without_flagged)
+TASK_ID="${SLURM_ARRAY_TASK_ID:?Submit as a SLURM array job}"
+if (( TASK_ID < 0 || TASK_ID >= 18 )); then
+  echo "ERROR: SLURM_ARRAY_TASK_ID=${TASK_ID} is outside 0-17." >&2
+  exit 1
+fi
+GROUP_INDEX=$(( TASK_ID / 2 ))
+SCENARIO_INDEX=$(( TASK_ID % 2 ))
+GROUP="${VCF_GROUPS[$GROUP_INDEX]}"
+SCENARIO="${SCENARIOS[$SCENARIO_INDEX]}"
+
+if [[ "$SCENARIO" == "with_flagged" ]]; then
+  INPUT_VCF="${BASE}/siteMiss10/${GROUP}/${GROUP}.DP8.GQ20.excl60.siteMiss10.recalcAN.vcf.gz"
+else
+  INPUT_VCF="${BASE}/outlier_removed/siteMiss10/${GROUP}/${GROUP}.DP8.GQ20.excl60.noMADoutliers.siteMiss10.recalcAN.vcf.gz"
+fi
+
+OUT_DIR="${MAF_ROOT}/${SCENARIO}/${GROUP}"
+mkdir -p "$OUT_DIR"
+INPUT_BASE="$(basename "$INPUT_VCF" .vcf.gz)"
+OUTPUT_VCF="${OUT_DIR}/${INPUT_BASE}.MAF10.vcf.gz"
+
+COUNT_SUMMARY="${MAF_ROOT}/maf10_snp_counts_${SLURM_ARRAY_JOB_ID}.tsv"
+LOCK_FILE="${COUNT_SUMMARY}.lock"
+ROW_FILE="${OUT_DIR}/.${GROUP}.${SCENARIO}.${SLURM_JOB_ID}.row.tmp"
+
+for tool in bcftools awk flock; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: Required tool '$tool' is not on PATH." >&2
+    exit 1
+  fi
+done
+if [[ ! -r "$INPUT_VCF" ]]; then
+  echo "ERROR: Input VCF not found/readable: $INPUT_VCF" >&2
+  exit 1
+fi
+if [[ -e "$OUTPUT_VCF" ]]; then
+  echo "ERROR: Output already exists; move/remove it before rerunning: $OUTPUT_VCF" >&2
+  exit 1
+fi
+
+N_SAMPLES="$(bcftools query -l "$INPUT_VCF" | wc -l | tr -d ' ')"
+# Count input biallelic SNP records only (not indels or multiallelic records).
+N_SNP_INPUT="$(bcftools view --threads "${SLURM_CPUS_PER_TASK:-4}" -H -v snps -m2 -M2 "$INPUT_VCF" | wc -l | tr -d ' ')"
+
+# Recalculate allele-count tags for this exact sample set, retain biallelic SNPs,
+# and require minor allele frequency >= 0.10 (equivalent to AF 0.10-0.90 for
+# biallelic SNPs). This does not perform LD pruning.
+bcftools +fill-tags "$INPUT_VCF" -Ou -- -t AN,AC,AF,NS | bcftools view --threads "${SLURM_CPUS_PER_TASK:-4}" -v snps -m2 -M2 -q 0.10:minor -Oz -o "$OUTPUT_VCF"
+bcftools index -f "$OUTPUT_VCF"
+
+N_SNP_MAF10="$(bcftools index -n "$OUTPUT_VCF")"
+N_REMOVED=$(( N_SNP_INPUT - N_SNP_MAF10 ))
+
+# Verify all output SNPs meet the requested biallelic MAF threshold.
+if ! bcftools query -f '%INFO/AF\n' "$OUTPUT_VCF" | awk '$1 < 0.099999 || $1 > 0.900001 { bad=1 } END { exit bad }'; then
+  echo "ERROR: ${GROUP} ${SCENARIO}: output contains a biallelic SNP with MAF < 0.10." >&2
+  exit 1
+fi
+
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$SCENARIO" "$GROUP" "$N_SAMPLES" "$N_SNP_INPUT" "$N_SNP_MAF10" "$N_REMOVED" > "$ROW_FILE"
+
+# Add or replace this group/scenario row in the job-specific summary safely,
+# even when several array tasks finish at the same time.
+{
+  flock -x 200
+  if [[ ! -s "$COUNT_SUMMARY" ]]; then
+    printf 'scenario\tgroup\tn_samples\tbiallelic_snps_before_MAF\tbiallelic_snps_after_MAF10\tsnps_removed_by_MAF\n' > "$COUNT_SUMMARY"
+  fi
+  awk -F '\t' -v s="$SCENARIO" -v g="$GROUP" 'NR == 1 || !($1 == s && $2 == g)' "$COUNT_SUMMARY" > "${COUNT_SUMMARY}.tmp"
+  cat "$ROW_FILE" >> "${COUNT_SUMMARY}.tmp"
+  mv "${COUNT_SUMMARY}.tmp" "$COUNT_SUMMARY"
+} 200>"$LOCK_FILE"
+rm -f "$ROW_FILE"
+
+echo "Scenario: ${SCENARIO}; group: ${GROUP}; samples: ${N_SAMPLES}"
+echo "Input biallelic SNPs: ${N_SNP_INPUT}; retained at MAF >=0.10: ${N_SNP_MAF10}; removed: ${N_REMOVED}"
+echo "MAF-filtered VCF: ${OUTPUT_VCF}"
+echo "Count summary: ${COUNT_SUMMARY}"
+
+#END
